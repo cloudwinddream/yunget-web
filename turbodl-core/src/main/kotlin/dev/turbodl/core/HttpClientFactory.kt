@@ -100,6 +100,8 @@ internal object HttpClientFactory {
         }
         val builder = OkHttpClient.Builder()
             .dispatcher(dispatcher)
+            .eventListenerFactory(TaskTransferInstrumentation.listeners)
+            .addNetworkInterceptor(TaskTransferInstrumentation)
             // 默认 UA 拦截器：若请求未显式携带 User-Agent，注入配置的通用浏览器 UA（避免部分 CDN 拦截）。
             .addInterceptor { chain ->
                 val req = chain.request()
@@ -133,8 +135,7 @@ internal object HttpClientFactory {
             }
             .connectionPool(
                 ConnectionPool(
-                    // 空闲连接数至少跟得上单任务并发数，避免分片反复重建 TCP/TLS
-                    maxIdleConnections = maxOf(config.maxIdleConnections, config.maxConnectionsPerTask),
+                    maxIdleConnections = config.maxIdleConnections,
                     keepAliveDuration = config.keepAliveSeconds,
                     timeUnit = TimeUnit.SECONDS,
                 )
@@ -455,7 +456,11 @@ internal object HttpClientFactory {
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return emptyList()
-                val bytes = resp.body?.bytes() ?: return emptyList()
+                val body = resp.body ?: return emptyList()
+                val source = body.source()
+                val maxResponseBytes = 64L * 1024
+                source.request(maxResponseBytes)
+                val bytes = source.readByteArray(minOf(source.buffer.size, maxResponseBytes))
                 return parseDnsAnswers(bytes, hostname)
             }
         }

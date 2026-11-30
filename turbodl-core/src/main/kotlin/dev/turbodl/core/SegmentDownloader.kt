@@ -80,6 +80,28 @@ internal class SegmentDownloader(
     private val client get() = clientProvider()
     private val streamClient get() = (streamClientProvider ?: clientProvider)()
     private val activeCalls = ConcurrentHashMap<Long, MutableSet<okhttp3.Call>>()
+    private val telemetry = ConcurrentHashMap<Long, TaskTelemetry>()
+    private val cooldownGroups = ConcurrentHashMap<Long, String>()
+    private val sharedBackpressure = ConcurrentHashMap<Long, Boolean>()
+    private val cooldowns = SourceCooldowns()
+    private val retryAfterBySource = ConcurrentHashMap<Pair<Long, String>, Long>()
+
+    internal fun takeRetryAfterMs(taskId: Long, url: String): Long? = retryAfterBySource.remove(taskId to url)
+
+    internal fun attachTelemetry(taskId: Long, details: TaskTelemetry, group: String? = null, recoverConcurrency: Boolean = true) {
+        telemetry[taskId] = details
+        sharedBackpressure[taskId] = recoverConcurrency
+        if (group != null) cooldownGroups[taskId] = group else cooldownGroups.remove(taskId)
+        details.onHttpResponse = { url, code, hint ->
+            if (code == 429 || code == 503) cooldownGroups[taskId]?.let { sourceGroup ->
+                cooldowns.defer(url, sourceGroup, parseRetryAfter(hint) ?: 1_000L,
+                    sharedBackpressure[taskId] != false, details.connections)
+            }
+        }
+    }
+
+    internal fun sharesCooldown(taskId: Long, url: String): Boolean =
+        cooldownGroups[taskId]?.let { cooldowns.isCooling(url, it) } == true
 
     /**
      * 各任务**已学习到的重定向终址**（原始链 → CDN 临时直链）。
@@ -121,6 +143,7 @@ internal class SegmentDownloader(
      * 三者对用户意味着完全不同的下一步。这里把原因记下来供上层取用，用完即清。
      */
     private val failureByTask = ConcurrentHashMap<Long, String>()
+    private val lastHttpStatusByTask = ConcurrentHashMap<Long, Int>()
 
     /**
      * 服务器给出的 `Retry-After`（毫秒，按 taskId）。
@@ -137,14 +160,16 @@ internal class SegmentDownloader(
     /**
      * 解析 `Retry-After`：既支持秒数，也支持 HTTP 日期。
      *
-     * @return 毫秒（已夹到 [0, 120s]）；无法解析返回 null。
+     * @return 非负毫秒，最多记录七天；超过自动等待上限的提示由重试策略决定停止。
      */
     private fun parseRetryAfter(value: String?): Long? {
         val raw = value?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         raw.toLongOrNull()?.let { secs ->
             // 秒数形式：0 是合法的（"立刻重试"）。
-            return (secs * 1000L).coerceIn(0L, MAX_RETRY_AFTER_MS)
+            if (secs < 0) return null
+            return secs.coerceAtMost(MAX_RETRY_AFTER_MS / 1000L) * 1000L
         }
+        if (raw.all { it in '0'..'9' }) return MAX_RETRY_AFTER_MS
         val date = runCatching {
             java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
                 .parse(raw, java.time.Instant::from)
@@ -155,6 +180,9 @@ internal class SegmentDownloader(
 
     /** 取出（并清掉）最近一次整文件下载的失败原因；没有则返回 null。 */
     fun takeWholeError(taskId: Long): String? = failureByTask.remove(taskId)
+
+    /** 最近一次真实 HTTP 错误状态，供错误归因使用；不会保留合并类别文字。 */
+    internal fun lastHttpStatus(taskId: Long): Int? = lastHttpStatusByTask[taskId]
 
     /** 取本次分片实际应请求的地址：优先用已学习到的终址，否则回落到原始 URL。 */
     private fun urlFor(taskId: Long, original: String): String =
@@ -210,6 +238,11 @@ internal class SegmentDownloader(
             firstRequestOwners.remove(key)
         }
         activeCalls.remove(taskId)
+        lastHttpStatusByTask.remove(taskId)
+        telemetry.remove(taskId)
+        cooldownGroups.remove(taskId)
+        sharedBackpressure.remove(taskId)
+        retryAfterBySource.keys.removeAll { it.first == taskId }
     }
 
     companion object {
@@ -230,8 +263,9 @@ internal class SegmentDownloader(
          */
         private const val WRITE_BUFFER_BYTES = 64 * 1024
 
-        /** `Retry-After` 的上限：超过两分钟就不值得干等，宁可退避重投（可能换到别的节点）。 */
-        private const val MAX_RETRY_AFTER_MS = 120_000L
+        /** Bounded storage for server hints, distinct from how long automatic retry may wait. */
+        private const val MAX_RETRY_AFTER_MS = 7L * 24 * 60 * 60 * 1000
+        private const val MAX_AUTOMATIC_PROBE_WAIT_MS = 120_000L
 
     }
 
@@ -334,6 +368,7 @@ internal class SegmentDownloader(
          * 只用于**判断要不要换 UA**（401/403/HTML 拦截页）与诊断，不参与下载决策。
          */
         val statusCode: Int = 0,
+        val retryAfterMs: Long? = null,
     ) {
         /**
          * 续传校验令牌：把「大小 + ETag + Last-Modified」压成一个字符串。
@@ -438,11 +473,15 @@ internal class SegmentDownloader(
         userAgentOverride: String? = null,
         /** Use the segment client so its pool can reuse the probe connection. */
         useSegmentClient: Boolean = false,
+        taskId: Long? = null,
     ): ProbeResult =
         withContext(Dispatchers.IO) {
+            taskId?.let { id -> cooldownGroups[id]?.let { cooldowns.await(url, it) } }
             val req = Request.Builder()
                 .url(url)
                 .tag(RequestOrigin::class.java, RequestOrigin(url))
+                .tag(TaskTelemetry::class.java, taskId?.let { telemetry[it] })
+                .tag(ProbeCall::class.java, ProbeCall)
                 .header("Range", rangeSpec)
                 .apply { headers.forEach { (k, v) -> header(k, v) } }
                 // 协商用的 UA 要在 headers **之后**设置：headers 里带的那份不生效时，
@@ -460,7 +499,7 @@ internal class SegmentDownloader(
                 baseClient.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build()
             else baseClient
             val call = effClient.newCall(req)
-            val handle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+            val handle = HttpCallCancellation(call, coroutineContext)
             var callCompleted = false
             try {
                 val result = call.execute().use { resp ->
@@ -470,6 +509,8 @@ internal class SegmentDownloader(
                     val etag = resp.header("ETag")?.trim()?.takeIf { it.isNotBlank() }
                     val lastMod = resp.header("Last-Modified")?.trim()?.takeIf { it.isNotBlank() }
                     val ctype = resp.header("Content-Type")?.trim()?.takeIf { it.isNotBlank() }
+                    val retryAfter = if (resp.code == 429 || resp.code == 503)
+                        parseRetryAfter(resp.header("Retry-After")) else null
                     val suggested = parseContentDisposition(resp.header("Content-Disposition"))
                         ?: sanitizeFileName(
                             finalUrl.substringBefore('?').substringAfterLast('/')
@@ -477,7 +518,7 @@ internal class SegmentDownloader(
                         )
                     if (resp.header("Content-Type").orEmpty().contains("text/html", true)) {
                         return@use ProbeResult(null, false, finalUrl, etag, lastMod, suggested, ctype,
-                            statusCode = resp.code)
+                            statusCode = resp.code, retryAfterMs = retryAfter)
                     }
                     when (resp.code) {
                         206 -> {
@@ -490,7 +531,7 @@ internal class SegmentDownloader(
                                 runCatching { resp.body?.byteStream()?.read() }
                             }
                             ProbeResult(total, true, finalUrl, etag, lastMod, suggested, ctype,
-                                statusCode = resp.code)
+                                statusCode = resp.code, retryAfterMs = retryAfter)
                         }
                         200 -> {
                             // 未返回 206：多数为不支持 Range；但若服务器声明 Accept-Ranges: bytes，
@@ -500,10 +541,10 @@ internal class SegmentDownloader(
                             val acceptRanges = resp.header("Accept-Ranges")
                                 .orEmpty().contains("bytes", ignoreCase = true)
                             ProbeResult(total, acceptRanges, finalUrl, etag, lastMod, suggested, ctype,
-                                statusCode = resp.code)
+                                statusCode = resp.code, retryAfterMs = retryAfter)
                         }
                         else -> ProbeResult(null, false, finalUrl, etag, lastMod, suggested, ctype,
-                            statusCode = resp.code)
+                            statusCode = resp.code, retryAfterMs = retryAfter)
                     }
                 }
                 callCompleted = true
@@ -517,7 +558,7 @@ internal class SegmentDownloader(
                 ProbeResult(null, false, url)
             } finally {
                 if (!callCompleted) runCatching { call.cancel() }
-                handle?.dispose()
+                handle.dispose()
             }
         }
 
@@ -576,6 +617,7 @@ internal class SegmentDownloader(
         timeoutMs: Long,
         initial: ProbeResult,
         useSegmentClient: Boolean,
+        taskId: Long? = null,
     ): ProbeResult {
         val explicit = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
         if (explicit) return initial
@@ -590,7 +632,7 @@ internal class SegmentDownloader(
                 timeoutMs = timeoutMs,
                 rangeSpec = RANGE_MIN,
                 userAgentOverride = ua,
-                useSegmentClient = useSegmentClient,
+                useSegmentClient = useSegmentClient, taskId = taskId,
             )
             // 换到 UA 之后必须**真的能下**才算数：拿到 Range 支持，或至少不再是 HTML/401/403。
             val stillBlocked = r.contentType.orEmpty().contains("text/html", ignoreCase = true) ||
@@ -629,6 +671,7 @@ internal class SegmentDownloader(
         val effClient = if (timeoutMs > 0)
             client.newBuilder().callTimeout(timeoutMs, TimeUnit.MILLISECONDS).build() else client
         val call = effClient.newCall(req)
+        val handle = HttpCallCancellation(call, coroutineContext)
         try {
             call.execute().use { resp ->
                 // 只认 206（精确区间）；start==0 时允许 200（部分服务器对 bytes=0- 回整文件）。
@@ -657,6 +700,7 @@ internal class SegmentDownloader(
         } catch (e: Exception) {
             null
         } finally {
+            handle.dispose()
             runCatching { if (!call.isCanceled()) call.cancel() }
         }
     }
@@ -674,6 +718,7 @@ internal class SegmentDownloader(
         timeoutMs: Long,
         retries: Int,
         useSegmentClient: Boolean = false,
+        taskId: Long? = null,
     ): ProbeResult {
         var last = ProbeResult(null, false, url)
         // UA 协商只做一次（结论对一个域名是稳定的），协商出结果就贯穿整个任务。
@@ -690,10 +735,25 @@ internal class SegmentDownloader(
                 timeoutMs = timeoutMs,
                 rangeSpec = RANGE_MIN,
                 userAgentOverride = negotiated,
-                useSegmentClient = useSegmentClient,
+                useSegmentClient = useSegmentClient, taskId = taskId,
             )
             last = r
             if (r.supportsRange) return r
+
+            // Capacity errors can contain HTML too; honor the server before UA negotiation.
+            if (r.statusCode == 429 || r.statusCode == 503) {
+                val wait = r.retryAfterMs ?: 0L
+                if (wait > MAX_AUTOMATIC_PROBE_WAIT_MS) {
+                    throw IOException("探测被限流（HTTP ${r.statusCode}），请稍后重试，原有断点已保留",
+                        SourceCooldownDeferred(wait))
+                }
+                if (attempt >= retries) {
+                    throw IOException("探测请求持续被限流（HTTP ${r.statusCode}），请稍后重试")
+                }
+                val backoff = (500L shl attempt.coerceAtMost(6)).coerceAtMost(30_000L)
+                delay(maxOf(wait, backoff))
+                return@repeat
+            }
 
             // ② 【UA 协商】被拦（HTML 拦截页 / 401 / 403）时换 UA 再探。
             //
@@ -704,7 +764,7 @@ internal class SegmentDownloader(
             if (r.statusCode == 401 || r.statusCode == 403 ||
                 r.contentType.orEmpty().contains("text/html", ignoreCase = true)
             ) {
-                val n = negotiateUserAgent(url, headers, timeoutMs, r, useSegmentClient)
+                val n = negotiateUserAgent(url, headers, timeoutMs, r, useSegmentClient, taskId)
                 if (n.negotiatedUserAgent != null) {
                     negotiated = n.negotiatedUserAgent
                     last = n
@@ -737,7 +797,7 @@ internal class SegmentDownloader(
                     timeoutMs = timeoutMs,
                     rangeSpec = RANGE_FROM_START,
                     userAgentOverride = negotiated,
-                    useSegmentClient = useSegmentClient,
+                    useSegmentClient = useSegmentClient, taskId = taskId,
                 )
                 if (r2.supportsRange) return r2
                 if (r2.contentType.orEmpty().contains("text/html", ignoreCase = true)) return r2
@@ -826,6 +886,7 @@ internal class SegmentDownloader(
         var done = alreadyWritten.coerceAtLeast(0)
         if (done >= expected) return SegmentResult.OK
         val from = pieceStart + done
+        telemetry[taskId]?.phase(TransferPhase.TRANSFERRING)
 
         val gateKey = taskId to url
         val gate = firstRequestGates.computeIfAbsent(gateKey) { CompletableDeferred() }
@@ -839,21 +900,33 @@ internal class SegmentDownloader(
         // learner. Recheck before creating a Call so cancellation cannot race
         // past an unregistered request.
         if (taskId in cancelledSegmentTasks) return SegmentResult.FAILED
+        if (taskId in cancelledSegmentTasks) return SegmentResult.FAILED
         val target = urlFor(taskId, url)
         val req = Request.Builder()
             .url(target)
             .tag(RequestOrigin::class.java, RequestOrigin(url))
+            .tag(TaskTelemetry::class.java, telemetry[taskId])
             .header("Range", "bytes=$from-$end")
             .apply { if (!ifRange.isNullOrBlank()) header("If-Range", ifRange) }
             .apply { headers.forEach { (k, v) -> header(k, v) } }
             .header("Accept-Encoding", "identity")
             .get().build()
+        val sourceLease = try {
+            cooldownGroups[taskId]?.let { cooldowns.acquire(url, it, sharedBackpressure[taskId] != false) }
+        } catch (deferred: SourceCooldownDeferred) {
+            retryAfterByTask[taskId] = deferred.retryAfterMs
+            retryAfterBySource[taskId to url] = deferred.retryAfterMs
+            return SegmentResult.THROTTLED
+        }
+        if (taskId in cancelledSegmentTasks) { sourceLease?.release(); return SegmentResult.FAILED }
         val call = client.newCall(req)
         activeCalls.getOrPut(taskId) { ConcurrentHashMap.newKeySet() }.add(call)
         onCallStarted?.invoke(call)
         val handle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+        var completed = false
         return try {
             call.execute().use { resp ->
+                if (resp.code >= 400) lastHttpStatusByTask[taskId] = resp.code
                 if (resp.isSuccessful || resp.code == 416) {
                     val finalUrl = resp.request.url.toString()
                     learnResolvedUrl(taskId, url, finalUrl)
@@ -862,11 +935,18 @@ internal class SegmentDownloader(
                     forgetResolvedUrl(taskId, url)
                     return@use SegmentResult.FAILED
                 }
+                // Only resolving response headers needs single flight. A slow body
+                // must not postpone the other ranges after the final URL is known.
+                if (isFirstRequest) gate.complete(Unit)
                 when (val code = resp.code) {
                     429, 503 -> {
                         // 服务器说了"多久之后再来"就听它的：盲目退避要么继续被拒，要么白等。
-                        parseRetryAfter(resp.header("Retry-After"))
-                            ?.let { retryAfterByTask[taskId] = it }
+                        val retryAfter = parseRetryAfter(resp.header("Retry-After"))
+                        retryAfter?.let { retryAfterByTask[taskId] = it; retryAfterBySource[taskId to url] = it }
+                        cooldownGroups[taskId]?.let { group ->
+                            cooldowns.defer(url, group, retryAfter ?: 1_000L,
+                                sharedBackpressure[taskId] != false, telemetry[taskId]?.connections ?: 1)
+                        }
                         SegmentResult.THROTTLED
                     }
                     206 -> {
@@ -952,7 +1032,7 @@ internal class SegmentDownloader(
                         }
                     }
                 }
-            }
+            }.also { completed = it == SegmentResult.OK }
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
@@ -960,6 +1040,7 @@ internal class SegmentDownloader(
             reportFailure(describeIoFailure(e))
             SegmentResult.FAILED
         } finally {
+            sourceLease?.release(completed)
             if (isFirstRequest) {
                 gate.complete(Unit)
             }
@@ -1171,12 +1252,14 @@ internal class SegmentDownloader(
         var expected = end - start + 1
         if (existing >= expected) return SegmentResult.OK
         val from = start + existing
+        telemetry[taskId]?.phase(TransferPhase.TRANSFERRING)
 
         // 优先用已学习到的重定向终址；没有就先用原始 URL（这一次会跟 302，并把终址记下来）。
         val target = urlFor(taskId, url)
         val req = Request.Builder()
             .url(target)
             .tag(RequestOrigin::class.java, RequestOrigin(url))
+            .tag(TaskTelemetry::class.java, telemetry[taskId])
             .header("Range", "bytes=$from-$end")
             .apply { if (!ifRange.isNullOrBlank()) header("If-Range", ifRange) }
             .apply { headers.forEach { (k, v) -> header(k, v) } }
@@ -1188,6 +1271,7 @@ internal class SegmentDownloader(
         val handle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
         return try {
             call.execute().use { resp ->
+                if (resp.code >= 400) lastHttpStatusByTask[taskId] = resp.code
                 // 学习重定向终址：`resp.request.url` 是**跟随所有 3xx 之后**的最终地址。
                 // 只在响应可用时记（成功或 416），避免把错误页/拦截页的地址当成终址。
                 if (resp.isSuccessful || resp.code == 416) {
@@ -1294,12 +1378,14 @@ internal class SegmentDownloader(
         cancelledSegmentTasks.remove(taskId)
         // 每次进入都先清掉上一次的原因，避免把上一轮的错误带给这一轮。
         failureByTask.remove(taskId)
+        telemetry[taskId]?.phase(TransferPhase.TRANSFERRING)
         val existing = outFile.length()
         // 整文件回退不做断点（避免与 Range 不支持的服务器语义冲突）：从 0 重写
         if (existing > 0) outFile.delete()
         val req = Request.Builder()
             .url(url)
             .tag(RequestOrigin::class.java, RequestOrigin(url))
+            .tag(TaskTelemetry::class.java, telemetry[taskId])
             .apply { headers.forEach { (k, v) -> header(k, v) } }
             .header("Accept-Encoding", "identity")
             .get().build()
@@ -1309,6 +1395,7 @@ internal class SegmentDownloader(
         val handle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
         try {
             call.execute().use { resp ->
+                if (resp.code >= 400) lastHttpStatusByTask[taskId] = resp.code
                 if (resp.header("Content-Type").orEmpty().contains("text/html", true)) {
                     // 【文案修正】旧文案「链接失效/需要 Referer」会把**地理封锁 / 反爬拦截**误导成
                     // "链接坏了或需要 Referer"。实测（OVH 从中国访问）：服务器返回的是 HTML 拦截页，
