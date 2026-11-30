@@ -124,7 +124,7 @@ data class GopeedCreateTaskRequest(
 data class TaskInfo(
     val id: Long,
     val fileName: String,
-    val status: String, // downloading | paused | completed | failed
+    val status: String, // downloading | queued | merging | retry_wait | paused | completed | failed | save_failed（已下完、落盘受阻） | dir_wait（下载目录不可用、等待恢复）
     val downloaded: Long,
     val total: Long,
     val speed: Long,
@@ -151,6 +151,11 @@ data class SettingsData(
     val maxRetries: Int = 3,
     // 服务器上的下载目录；留空则用当前用户的下载目录（如 ~/Downloads）
     val downloadDir: String = "",
+    // 下载目录所在文件系统的身份基线（java.nio.file.FileStore 的 type/name）：目录曾确认可用时
+    // 由后端记录，用于识别「NAS 未挂载、路径变成同名本地冒牌目录」（模式 B 校验）。
+    // 由后端维护：前端整表保存时不带这两项，后端在路径未变时保留旧基线、路径变更时重置重记。
+    val downloadDirFsType: String = "",
+    val downloadDirFsName: String = "",
     // 分网盘连接数（键：quark/uc/xunlei/baidu/pan123/c139），每个网盘单独设置（照搬原版模型）；
     // 缺省=默认 32，迅雷固定 8（后端强制，不可改）；普通直链下载用 32
     val platformConnections: Map<String, Int> = emptyMap(),

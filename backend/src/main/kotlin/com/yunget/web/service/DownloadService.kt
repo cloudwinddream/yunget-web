@@ -79,6 +79,12 @@ data class FreshLink(
  */
 typealias LinkRefreshProvider = suspend (TaskRecord, List<TaskRecord>) -> Map<Long, FreshLink>?
 
+/** 文件系统身份（java.nio.file.FileStore 的 type/name），用于模式 B 挂载丢失校验的基线比对 */
+data class FsInfo(val type: String, val name: String)
+
+/** 下载目录探针结果：ok=false 时 reason 是给用户看的原因；fsMismatch=true 表示疑似挂载丢失、当前是本地冒牌目录（模式 B） */
+data class DirProbe(val ok: Boolean, val reason: String = "", val fsMismatch: Boolean = false)
+
 /**
  * 下载服务：TurboDL 引擎的 Web 封装。
  * - 任务落盘到设置中的下载目录（默认当前用户的下载目录，如 ~/Downloads）
@@ -112,6 +118,17 @@ class DownloadService(dataDir: File) {
     private val retryBaseline = ConcurrentHashMap<Long, Long>()
     // 链接失效后的自动刷新：待执行的刷新 Job（与 retryJobs 分开，互不覆盖）
     private val autoRefreshJobs = ConcurrentHashMap<Long, kotlinx.coroutines.Job>()
+    // 落盘重试进行中标记：save_failed 的 retrySave 靠它原子认领，防巡检与手动点击双跑
+    private val savingNow = ConcurrentHashMap.newKeySet<Long>()
+    // 下载目录探针结果短缓存：批量任务同时启动时共享一次探针，避免逐个任务都去目标目录建临时文件
+    private val probeLock = Any()
+    private var probeCache: DirProbe? = null
+    private var probeCacheAt = 0L
+    private val baselineLock = Any()
+
+    /** 下载目录所在文件系统的身份（FileStore type/name）；可注入替身，供测试模拟挂载身份变化 */
+    @Volatile
+    var fsInfoProvider: (File) -> FsInfo? = { dir -> defaultFsInfo(dir) }
 
     /** 换链取链方（Main 装配；为空时刷新链接功能不可用，refreshAndResume 给出可读报错） */
     @Volatile
@@ -149,6 +166,16 @@ class DownloadService(dataDir: File) {
             while (true) {
                 delay(TRASH_SWEEP_INTERVAL_MS)
                 runCatching { purgeExpiredTrash() }
+            }
+        }
+        // 落盘恢复巡检：save_failed（已下完待保存）/ dir_wait（被目录探针挡住）任务，
+        // 在下载目录恢复可用后自动完成/启动，用户不用回来手动点。首轮稍延迟，之后约 90 秒一轮；
+        // 无待恢复任务时每轮只做一次廉价状态扫描、不做探针动作。
+        scope.launch {
+            delay(DIR_SWEEP_INITIAL_DELAY_MS)
+            while (true) {
+                runCatching { sweepSaveRecovery() }
+                delay(DIR_SWEEP_INTERVAL_MS)
             }
         }
     }
@@ -198,11 +225,29 @@ class DownloadService(dataDir: File) {
             }
             if (!ok) throw IllegalArgumentException("下载目录无法创建或不可写：$dir")
         }
-        settings = s.copy(downloadDir = dir)
+        val pathChanged = dir != settings.downloadDir.trim()
+        var merged = s.copy(downloadDir = dir)
+        // 文件系统身份基线由后端维护（前端整表保存不带这两项）：
+        // 路径变了 → 旧基线作废、按新目录重记；路径没变 → 保留旧基线，不被传入的空值覆盖
+        merged = when {
+            pathChanged -> merged.copy(downloadDirFsType = "", downloadDirFsName = "")
+            merged.downloadDirFsType.isBlank() && settings.downloadDirFsType.isNotBlank() ->
+                merged.copy(
+                    downloadDirFsType = settings.downloadDirFsType,
+                    downloadDirFsName = settings.downloadDirFsName
+                )
+            else -> merged
+        }
+        settings = merged
         try {
             settingsFile.writeText(json.encodeToString(settings))
         } catch (e: Exception) { e.printStackTrace() }
-        client.updateConfig(buildConfig(s))
+        // 目录刚通过可写校验：路径变更或尚无基线时按当前目录身份记基线。
+        // 路径未变且已有基线时不刷新——防 NAS 未挂载时本地冒牌目录把网络基线污染掉。
+        if (pathChanged || settings.downloadDirFsType.isBlank()) {
+            runCatching { fsInfoProvider(resolvedDownloadsDir())?.let { recordFsBaseline(it) } }
+        }
+        client.updateConfig(buildConfig(merged))
     }
 
     // ---------- 分网盘并发 ----------
@@ -298,6 +343,21 @@ class DownloadService(dataDir: File) {
         /** 自动刷新最小间隔：5 分钟；第 n 次在此基础上再叠加 (n-1) 个 5 分钟 */
         const val AUTO_REFRESH_BASE_MS = 5L * 60 * 1000
 
+        /** 落盘恢复巡检间隔（约 90 秒一轮）与首轮延迟 */
+        const val DIR_SWEEP_INTERVAL_MS = 90_000L
+        const val DIR_SWEEP_INITIAL_DELAY_MS = 5_000L
+        /** 探针结果缓存有效期：批量任务同时启动时共享一次探针 */
+        const val PROBE_CACHE_MS = 2_000L
+        /** 网络文件系统类型关键字：FileStore.type() 命中任一即按网络盘处理；
+         *  其余一律按本地处理——判不准宁可漏报，绝不误拦合法本地目录 */
+        val NETWORK_FS_KEYWORDS = listOf("smb", "cifs", "nfs", "webdav", "davfs")
+
+        /** type 是否网络文件系统（基线比对用，口径见 [NETWORK_FS_KEYWORDS]） */
+        fun isNetworkFsType(type: String): Boolean {
+            val t = type.lowercase()
+            return NETWORK_FS_KEYWORDS.any { t.contains(it) }
+        }
+
         /**
          * 自动刷新是否该接管这次失败（纯函数，供单测）：任务可刷新、失败像链接失效、
          * 且自动刷新次数未封顶，三者同时成立才接管；接管后不再并行走原死链重试。
@@ -327,6 +387,75 @@ class DownloadService(dataDir: File) {
     /** 给前端展示的设置（downloadDir 填为当前生效目录，方便查看与修改） */
     fun settingsForDisplay(): SettingsData =
         settings.copy(downloadDir = resolvedDownloadsDir().absolutePath)
+
+    private fun defaultFsInfo(dir: File): FsInfo? = try {
+        val store = java.nio.file.Files.getFileStore(dir.toPath())
+        FsInfo(store.type() ?: "", store.name() ?: "")
+    } catch (e: Exception) { null }
+
+    /** 记录/更新下载目录的文件系统身份基线（设置保存与探针补记共用；值未变时不重复落盘） */
+    private fun recordFsBaseline(info: FsInfo) {
+        synchronized(baselineLock) {
+            if (settings.downloadDirFsType == info.type && settings.downloadDirFsName == info.name) return
+            settings = settings.copy(downloadDirFsType = info.type, downloadDirFsName = info.name)
+            try {
+                settingsFile.writeText(json.encodeToString(settings))
+            } catch (e: Exception) { e.printStackTrace() }
+        }
+    }
+
+    /**
+     * 下载目录探针（运行时事实源；设置保存时的那次校验只在保存瞬间成立，不作数）：
+     * 在目标目录真实建一个唯一临时小文件、写 1 字节、删掉，全程成功才算可写
+     * （不只信 canWrite——网络文件系统上它会说谎）；再与基线比对文件系统身份，
+     * 识别模式 B（基线是网络盘、当前却变成非网络类型＝挂载疑似丢失、路径是本地冒牌目录）。
+     * 红线：基线是本地类型、或没有基线时，此校验永不拦截；判不准当前类型时按可用放行。
+     * 结果带 [PROBE_CACHE_MS] 缓存，批量任务同时启动时共享一次探针。
+     */
+    fun probeDownloadsDir(force: Boolean = false): DirProbe {
+        synchronized(probeLock) {
+            val c = probeCache
+            if (!force && c != null && System.currentTimeMillis() - probeCacheAt < PROBE_CACHE_MS) return c
+        }
+        val r = doProbeDownloadsDir()
+        synchronized(probeLock) { probeCache = r; probeCacheAt = System.currentTimeMillis() }
+        return r
+    }
+
+    private fun doProbeDownloadsDir(): DirProbe {
+        val dir = resolvedDownloadsDir()
+        if (!dir.isDirectory) {
+            return DirProbe(
+                false,
+                "下载目录不可用（目录不存在，可能 NAS 未挂载）：${dir.absolutePath}。目录恢复后将自动开始/完成，无需重新下载"
+            )
+        }
+        val tmp = File(dir, ".yunget-probe-" + java.util.UUID.randomUUID().toString())
+        try {
+            tmp.outputStream().use { it.write(1) }
+        } catch (e: Exception) {
+            return DirProbe(
+                false,
+                "下载目录不可用（不可写，可能 NAS 未挂载）：${dir.absolutePath}（${e.message ?: e.javaClass.simpleName}）。目录恢复后将自动开始/完成，无需重新下载"
+            )
+        } finally {
+            runCatching { tmp.delete() }
+        }
+        // 模式 B 基线比对：基线网络、当前非网络 → 挂载疑似丢失
+        val cur = runCatching { fsInfoProvider(dir) }.getOrNull()
+        val baseType = settings.downloadDirFsType
+        if (baseType.isBlank()) {
+            // 无基线：补记且放行，永不拦截
+            if (cur != null) recordFsBaseline(cur)
+        } else if (cur != null && isNetworkFsType(baseType) && !isNetworkFsType(cur.type)) {
+            return DirProbe(
+                false,
+                "下载目录所在磁盘与此前记录的网络磁盘不一致（此前 $baseType，当前 ${cur.type}），可能 NAS 未挂载、当前路径是本地目录；为避免文件下到错误位置已暂停，挂载 NAS 后将自动开始/完成",
+                fsMismatch = true
+            )
+        }
+        return DirProbe(true)
+    }
 
     private fun loadSettings(): SettingsData = try {
         if (settingsFile.exists()) json.decodeFromString(settingsFile.readText()) else SettingsData()
@@ -381,9 +510,18 @@ class DownloadService(dataDir: File) {
         if (!alreadyRegistered && !starting.add(id)) return
         scope.launch {
             try {
+                val fresh = tasks[id] ?: return@launch
+                // 启动前探针：下载目录此刻不可用（NAS 未挂载等）就别开下——分片虽写本地临时目录，
+                // 但最后落盘注定失败，白白耗掉直链寿命与数小时下载。任务落 dir_wait、不占平台槽位，
+                // 巡检探到目录恢复后自动启动（用户也可手动点继续、届时重新探针）。
+                val probe = probeDownloadsDir()
+                if (!probe.ok) {
+                    tasks[id] = fresh.copy(status = "dir_wait", error = probe.reason)
+                    persistTasks()
+                    return@launch
+                }
                 // 先标排队：分网盘并发闸门按网盘各自限流，拿到槽位才真正提交。
                 // 用最新记录回写，避免把排队期间刚改的 priority 一并覆盖掉
-                val fresh = tasks[id] ?: return@launch
                 tasks[id] = fresh.copy(status = "queued", error = "")
                 persistTasks()
                 if (!acquirePlatformSlot(id, fresh.platform)) return@launch
@@ -435,6 +573,14 @@ class DownloadService(dataDir: File) {
     fun resume(id: Long) {
         val t = tasks[id] ?: return
         if (t.status == "completed") return
+        // 落盘失败的任务点「继续」= 只重试保存：数据已下完、本机临时文件还在，
+        // 只补搬运一步，不经引擎、不重新下载（分流收敛在这一处，单个/批量/全部启动都受益）
+        if (t.status == "save_failed") {
+            cancelRetry(id)
+            cancelAutoRefresh(id)
+            scope.launch { retrySave(id) }
+            return
+        }
         // 正在下载/合并的不要重入；在排队且已有等待协程时也不要重复拉起
         // （startInternal 的在途守卫也会挡，这里提前返回避免无谓地清零重试计数）
         if (t.status == "downloading" || t.status == "merging") return
@@ -947,14 +1093,25 @@ class DownloadService(dataDir: File) {
         }
     }
 
-    private suspend fun onCompleted(id: Long, file: File, totalBytes: Long) {
-        val task = tasks[id] ?: return
+    // ---------- 落盘（搬运已下完的 .part）与保存失败恢复 ----------
+
+    private fun saveFailedError(e: Exception): String =
+        "文件已下载完成，但写入下载目录失败（目录不存在或不可写，可能 NAS 未挂载）：${e.message ?: e.javaClass.simpleName}。数据已保留，目录恢复后点「重试保存」即可完成，无需重新下载"
+
+    /**
+     * 把已下完的 .part 搬进下载目录，返回最终文件（onCompleted 与 retrySave 共用同一实现）。
+     * 失败抛异常；copy 中途失败会删掉本次新建的目标残件——uniqueFile 选名时目标尚不存在，
+     * 残件必为本次 copy 所建，删之安全（不删会留半截文件冒充成品、还会逼后续成品改用 (1) 序号）。
+     */
+    private fun movePartIntoDownloads(task: TaskRecord, file: File): File {
+        val base = resolvedDownloadsDir()
+        val destDir = if (task.relPath.isBlank()) base
+        else File(base, task.relPath).apply { mkdirs() }
+            .takeIf { it.canonicalPath.startsWith(base.canonicalPath) } ?: base
+        val dest = uniqueFile(destDir, task.fileName)
+        // 记录 copy 开始前 dest 是否已存在：残件清理只删「本次创建」的，绝不碰先前已有的文件
+        val destPreExisted = dest.exists()
         try {
-            val base = resolvedDownloadsDir()
-            val destDir = if (task.relPath.isBlank()) base
-            else File(base, task.relPath).apply { mkdirs() }
-                    .takeIf { it.canonicalPath.startsWith(base.canonicalPath) } ?: base
-            val dest = uniqueFile(destDir, task.fileName)
             // 同线程内移动/复制
             if (!file.renameTo(dest)) {
                 file.copyTo(dest, overwrite = true)
@@ -962,20 +1119,111 @@ class DownloadService(dataDir: File) {
             } else if (file.exists()) {
                 file.delete()
             }
-            val actual = dest.length()
-            val finalTotal = maxOf(if (totalBytes > 0) totalBytes else 0L, actual, task.total)
-            tasks[id] = task.copy(
-                status = "completed", savePath = dest.absolutePath,
-                downloaded = actual, total = finalTotal, error = ""
-            )
+        } catch (e: Exception) {
+            if (!destPreExisted) runCatching { if (dest.exists()) dest.delete() }
+            throw e
+        }
+        return dest
+    }
+
+    /** 落盘成功后的统一收尾：写回 savePath、大小定格、落盘持久化（onCompleted 与 retrySave 共用） */
+    private fun finishSavedTask(task: TaskRecord, dest: File, totalBytesHint: Long) {
+        val actual = dest.length()
+        val finalTotal = maxOf(if (totalBytesHint > 0) totalBytesHint else 0L, actual, task.total)
+        tasks[task.id] = task.copy(
+            status = "completed", savePath = dest.absolutePath,
+            downloaded = actual, total = finalTotal, error = ""
+        )
+        persistTasks()
+    }
+
+    /**
+     * 重试保存：save_failed 任务只重跑落盘＋收尾，全程不经引擎、不 submit。
+     * 引擎在发 Completed 前已销毁分片侧车，续传无从谈起——但 .part 本体完整保留在本地
+     * 临时目录，核对长度后直接搬运即可。经 [savingNow] 原子认领，巡检与手动点击并发不双跑。
+     * 名额账目：落盘失败时 onCompleted 的 finally 已释放平台槽位，这里成功/失败都不再碰槽位
+     *（releasePlatformSlot 按任务幂等，即便误调也是 no-op）。
+     * @return true=已落盘完成；false=未完成（原因已写回任务 error）
+     */
+    suspend fun retrySave(id: Long): Boolean {
+        if (!savingNow.add(id)) return false
+        try {
+            val t = tasks[id] ?: return false
+            if (t.status != "save_failed") return false
+            val part = File(tmpDir, "task_${id}.part")
+            if (!part.exists() || (t.total > 0 && part.length() != t.total)) {
+                // 已下数据不完整：只重试保存无从谈起，回退到正常重下路径（落 failed、点继续即重下）并说明
+                val actual = if (part.exists()) part.length() else 0L
+                tasks[id] = t.copy(
+                    status = "failed",
+                    error = "本地已下载数据不完整（应为 ${t.total} 字节，实际 $actual 字节），无法只重试保存；点「继续」将重新下载"
+                )
+                persistTasks()
+                return false
+            }
+            return try {
+                val dest = movePartIntoDownloads(t, part)
+                // 搬运期间任务可能被用户删除：记录已没了（或状态已变）就撤销本次落盘，不把已删任务复活
+                val cur = tasks[id]
+                if (cur == null || cur.status != "save_failed") {
+                    runCatching { dest.delete() }
+                    return false
+                }
+                finishSavedTask(cur, dest, t.total)
+                // 清理回调（如夸克临时转存目录）：与 onCompleted 成功路径同一收尾
+                callbacks.remove(id)?.let { cb -> runCatching { cb() } }
+                System.out.println("[save] task=$id 重试保存成功：${dest.absolutePath}")
+                true
+            } catch (e: Exception) {
+                tasks[id]?.let { tasks[id] = it.copy(status = "save_failed", error = saveFailedError(e)) }
+                persistTasks()
+                false
+            }
+        } finally {
+            savingNow.remove(id)
+        }
+    }
+
+    /** 落盘恢复巡检：目录恢复可用后，save_failed 逐个自动重试保存、dir_wait 逐个自动启动；
+     *  单个任务失败不阻塞其余，失败原因由 retrySave/探针写回各自任务 */
+    private suspend fun sweepSaveRecovery() {
+        val saveFailed = tasks.values.filter { it.status == "save_failed" }
+        val dirWait = tasks.values.filter { it.status == "dir_wait" }
+        if (saveFailed.isEmpty() && dirWait.isEmpty()) return
+        val probe = probeDownloadsDir(force = true)
+        if (!probe.ok) {
+            // 目录仍不可用：把最新原因同步到等待任务上（挂载情况可能已变），保存失败任务保持原样等下轮
+            var changed = false
+            dirWait.forEach { t ->
+                if (t.error != probe.reason) {
+                    tasks[t.id] = t.copy(error = probe.reason)
+                    changed = true
+                }
+            }
+            if (changed) persistTasks()
+            return
+        }
+        for (t in saveFailed) runCatching { retrySave(t.id) }
+        for (t in dirWait) {
+            // 仍是等待态才启动；startInternal 内部还有探针与在途守卫双保险，不会与手动继续双跑
+            if (tasks[t.id]?.status == "dir_wait") startInternal(t.id)
+        }
+    }
+
+    private suspend fun onCompleted(id: Long, file: File, totalBytes: Long) {
+        val task = tasks[id] ?: return
+        try {
+            val dest = movePartIntoDownloads(task, file)
+            finishSavedTask(task, dest, totalBytes)
             turboIds.remove(id)?.let { turboToTask.remove(it) }
             speeds.remove(id); etas.remove(id)
             releasePlatformSlot(id)
-            persistTasks()
             // 清理回调（如夸克临时转存目录）
             callbacks.remove(id)?.let { cb -> runCatching { cb() } }
         } catch (e: Exception) {
-            tasks[id]?.let { tasks[id] = it.copy(status = "failed", error = "保存失败：${e.message}") }
+            // 落盘失败与下载失败彻底分家：数据已下完、.part 完整保留在本地临时目录，
+            // 落专属状态 save_failed——目录恢复后只重试保存（retrySave），永不重新下载
+            tasks[id]?.let { tasks[id] = it.copy(status = "save_failed", error = saveFailedError(e)) }
             persistTasks()
         } finally {
             // 成功路径已在 try 内清理过一遍（均为幂等操作，这里重复调用无副作用）；

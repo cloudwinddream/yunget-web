@@ -494,7 +494,7 @@ async function directDownload() {
 let pollTimer = null;
 function startTaskPoll() { stopTaskPoll(); pollTimer = setInterval(loadTasks, 2000); }
 function stopTaskPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
-const STATUS_TXT = { downloading: '下载中', queued: '排队中', merging: '合并中', retry_wait: '等待重试', paused: '已暂停', completed: '已完成', failed: '失败' };
+const STATUS_TXT = { downloading: '下载中', queued: '排队中', merging: '合并中', retry_wait: '等待重试', paused: '已暂停', completed: '已完成', failed: '失败', save_failed: '保存失败', dir_wait: '等待目录' };
 let taskMap = {};               // id -> task
 const selectedTasks = new Set();
 const expandedBatches = new Set();
@@ -502,10 +502,11 @@ function renderTask(t) {
   const d = document.createElement('div');
   d.className = 'task';
   const pct = t.total > 0 ? Math.min(100, Math.round(t.downloaded * 100 / t.total)) : 0;
-  const bar = t.status === 'completed' ? 'done' : (t.status === 'failed' ? 'fail' : '');
+  const bar = t.status === 'completed' ? 'done' : ((t.status === 'failed' || t.status === 'save_failed') ? 'fail' : '');
   let actions = '';
   if (t.status === 'downloading' || t.status === 'queued' || t.status === 'retry_wait') actions += `<button class="ghost small" onclick="taskOp(${t.id},'pause')">暂停</button>`;
-  if (t.status === 'paused' || t.status === 'failed' || t.status === 'retry_wait') actions += `<button class="ghost small" onclick="taskOp(${t.id},'resume')">继续</button>`;
+  if (t.status === 'save_failed') actions += `<button class="ghost small" onclick="taskOp(${t.id},'resume')" title="文件已下载完成、数据保留在本机；目录恢复后点此只补保存这一步，不会重新下载">重试保存</button>`;
+  if (t.status === 'paused' || t.status === 'failed' || t.status === 'retry_wait' || t.status === 'dir_wait') actions += `<button class="ghost small" onclick="taskOp(${t.id},'resume')">继续</button>`;
   if ((t.status === 'failed' || t.status === 'paused' || t.status === 'retry_wait') && t.canRefresh) actions += `<button class="ghost small" onclick="taskRefresh(${t.id})" title="链接过期时凭来源重新取一条新链，已下进度保留、接着下">刷新链接并继续</button>`;
   actions += `<button class="danger small" onclick="taskDel(${t.id})">删除</button>`;
   if (t.status === 'completed') actions += `<button class="danger small" onclick="taskDelFile(${t.id})">删除任务＋文件</button>`;
@@ -535,7 +536,7 @@ function renderBatch(batchId, batchName, kids) {
   const wrap = document.createElement('div');
   wrap.className = 'batch';
   const done = kids.filter(t => t.status === 'completed').length;
-  const failed = kids.filter(t => t.status === 'failed').length;
+  const failed = kids.filter(t => t.status === 'failed' || t.status === 'save_failed').length;
   const downloading = kids.filter(t => t.status === 'downloading' || t.status === 'queued' || t.status === 'merging' || t.status === 'retry_wait').length;
   const totalBytes = kids.reduce((a, t) => a + (t.total || 0), 0);
   const downBytes = kids.reduce((a, t) => a + Math.min(t.downloaded || 0, t.total || (t.downloaded || 0)), 0);
@@ -549,7 +550,7 @@ function renderBatch(batchId, batchName, kids) {
   const open = expandedBatches.has(batchId);
   let acts = `<button class="ghost small" onclick="toggleBatch('${batchId}')">${open ? '收起' : '展开'}</button>`;
   if (downloading > 0) acts += `<button class="ghost small" onclick="batchOp('${batchId}','pause')">暂停全部</button>`;
-  if (kids.some(t => t.status === 'paused' || t.status === 'failed')) acts += `<button class="ghost small" onclick="batchOp('${batchId}','resume')">继续全部</button>`;
+  if (kids.some(t => t.status === 'paused' || t.status === 'failed' || t.status === 'save_failed' || t.status === 'dir_wait')) acts += `<button class="ghost small" onclick="batchOp('${batchId}','resume')">继续全部</button>`;
   acts += `<button class="danger small" onclick="batchDelete('${batchId}', false, this)">删批次（仅任务）</button>`;
   acts += `<button class="danger small" onclick="batchDelete('${batchId}', true, this)">删批次（任务+文件）</button>`;
   const head = document.createElement('div');
@@ -575,7 +576,7 @@ function toggleBatch(batchId) {
 }
 async function batchOp(batchId, op) {
   const kids = Object.values(taskMap).filter(t => t.batchId === batchId);
-  const ids = kids.filter(t => op === 'pause' ? (t.status === 'downloading' || t.status === 'queued') : (t.status === 'paused' || t.status === 'failed')).map(t => t.id);
+  const ids = kids.filter(t => op === 'pause' ? (t.status === 'downloading' || t.status === 'queued') : (t.status === 'paused' || t.status === 'failed' || t.status === 'save_failed' || t.status === 'dir_wait')).map(t => t.id);
   if (ids.length) await api(`/api/tasks/batch-${op}`, 'POST', { ids });
   loadTasks();
 }
@@ -709,9 +710,10 @@ async function taskPriority(id, p) {
   if (!r.ok) { showMsg('taskMsg', r.message || '设置优先级失败', false); return; }
   loadTasks();
 }
-// 全局暂停/全部启动、所选暂停/继续：状态口径——可暂停=下载中/排队中/等待重试/合并中，可启动=已暂停/失败
+// 全局暂停/全部启动、所选暂停/继续：状态口径——可暂停=下载中/排队中/等待重试/合并中，
+// 可启动=已暂停/失败/保存失败（走重试保存）/等待目录（重新探针后启动）
 const PAUSABLE_STATES = ['downloading', 'queued', 'retry_wait', 'merging'];
-const RESUMABLE_STATES = ['paused', 'failed'];
+const RESUMABLE_STATES = ['paused', 'failed', 'save_failed', 'dir_wait'];
 async function pauseAllTasks() {
   const ids = Object.values(taskMap).filter(t => PAUSABLE_STATES.includes(t.status)).map(t => t.id);
   if (!ids.length) { showMsg('taskMsg', '没有可暂停的任务', false); return; }
