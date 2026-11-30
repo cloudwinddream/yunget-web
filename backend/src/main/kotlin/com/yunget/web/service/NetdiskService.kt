@@ -1395,7 +1395,12 @@ class NetdiskService(
                 "Cookie" to credential,
                 "User-Agent" to BaiduConstants.UA_NETDISK
             )
-            Platform.C139 -> mapOf("User-Agent" to C139Constants.PC_UA)
+            // 139 直链缺官方 Referer 时 OBS 会回占位文件/错误页（对齐 C139Api 请求配方与 YunGet v2.7.36 修复）
+            Platform.C139 -> mapOf(
+                "User-Agent" to C139Constants.PC_UA,
+                "Referer" to "https://yun.139.com/",
+                "Origin" to "https://yun.139.com"
+            )
             // 123 直链为 CDN 签名地址，必须带 Referer
             Platform.PAN123 -> mapOf(
                 "User-Agent" to Pan123Constants.WEB_UA,
