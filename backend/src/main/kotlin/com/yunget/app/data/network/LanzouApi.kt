@@ -361,7 +361,10 @@ class LanzouApi(
         withContext(Dispatchers.IO) {
             val json = doupload(cookie, uid, vei, listOf("task" to "22", "file_id" to fileId))
             val info = json.optJSONObject("info") ?: throw IllegalStateException("蓝奏未返回分享链接")
-            buildShareInfo(info.optString("f_id"), info.optString("is_newd"), info.optString("pwd"))
+            buildShareInfo(
+                info.optString("f_id"), info.optString("is_newd"),
+                effectiveSharePwd(info), allowUrlPwd = !shareHasNoPwd(info)
+            )
         }
 
     /** B11：获取文件夹分享链接。 */
@@ -369,8 +372,28 @@ class LanzouApi(
         withContext(Dispatchers.IO) {
             val json = doupload(cookie, uid, vei, listOf("task" to "18", "file_id" to folderId))
             val info = json.optJSONObject("info") ?: throw IllegalStateException("蓝奏未返回分享链接")
-            buildShareInfo(info.optString("new_url"), info.optString("is_newd"), info.optString("pwd"))
+            buildShareInfo(
+                info.optString("new_url"), info.optString("is_newd"),
+                effectiveSharePwd(info), allowUrlPwd = !shareHasNoPwd(info)
+            )
         }
+
+    /**
+     * task=22/18 响应里「这个分享到底有没有提取码」的准据是 `onof` 开关，不是 `pwd` 字段本身。
+     *
+     * 无密码的文件/文件夹，info.pwd 里会残留一个历史默认值；若照单全收当成真提取码，
+     * 后面取链会把这串残留值当密码提交 —— 文件根本没密码，服务端回「密码错误」，
+     * 最终误报成「蓝奏提取码错误」，而用户从没设过码、无从检查
+     * （YunGet v2.7.54 修的正是这一处，我们此前全仓不读 onof、风险同形）。
+     * onof 明确为关（"0"）时 pwd 一律作废；onof 缺失时回退现行口径（照读 pwd），兼容老响应。
+     */
+    internal fun effectiveSharePwd(info: JSONObject): String {
+        return if (shareHasNoPwd(info)) "" else info.optString("pwd")
+    }
+
+    /** onof 是否明确声明「无密码」（onof="0"）；缺失/其他值一律 false，调用方回退现行判定。 */
+    internal fun shareHasNoPwd(info: JSONObject): Boolean =
+        info.optString("onof").trim() == "0"
 
     // ---------- 匿名分享（文档 §3） ----------
 
@@ -635,13 +658,16 @@ class LanzouApi(
                 }
             }
 
-            val ajaxJson = formPost(ajaxUrl, fields, entryUrl, origin, null)
+            // 接口下线回退：主接口（带密码时已优先 ajaxm）若回 407/404/405，自动换另一变体重试一次
+            val (ajaxJson, usedAjaxUrl) = postAjaxWithFallback(ajaxUrl) { url ->
+                formPost(url, fields, entryUrl, origin, null)
+            }
             LanzouLog.note(
                 "取链响应 zt=${ajaxJson.optInt("zt", -1)} inf=${ajaxJson.optString("inf").take(40)} " +
                     "字段=${fields.joinToString(",") { it.first }} withPwd=$withPwd"
             )
             LanzouLog.note(
-                "取链：提交 ${URI(ajaxUrl).path.orEmpty()}（${if (declared != null) "参数取自页面对象 ${declared.size} 项" else "参数取自固定变量名"}）"
+                "取链：提交 ${URI(usedAjaxUrl).path.orEmpty()}（${if (declared != null) "参数取自页面对象 ${declared.size} 项" else "参数取自固定变量名"}）"
             )
             validateAjax(ajaxJson, sentPwd = withPwd)
             val dom = ajaxJson.optString("dom")
@@ -1059,6 +1085,59 @@ class LanzouApi(
         }
     }
 
+    /**
+     * 取链接口「已下线/被代理拦下」的信号异常，携带 HTTP 状态码。
+     *
+     * 蓝奏 CDN 下线 `ajaxfile.php` 后对它返回 407（HTTP_PROXY_AUTH）；接口不存在是 404、
+     * 方法不被接受是 405。这三种都说明「这个接口地址本身不对」，换另一个变体还有救；
+     * 其余失败（429 频繁、5xx、业务 zt 错误）换接口没用，不在此列。
+     * 仍是 IllegalStateException，formPostRaw 的其他调用方按原有方式感知失败。
+     */
+    internal class AjaxEndpointGoneException(val code: Int, message: String) :
+        IllegalStateException(message)
+
+    /**
+     * 给定 HTTP 状态与响应体，判断是不是「接口已下线」，是则构造对应异常（不是返回 null）。
+     *
+     * 文案刻意与现行三条失败口径逐字一致（空体带状态码 / HTML 体按验证页 / 其余按服务异常）：
+     * formPostRaw 收到这三种状态时，外部可见的报错与改前不变，只是异常多带了状态码，
+     * 供取链路径识别后切换接口变体。
+     */
+    internal fun ajaxGoneExceptionOrNull(code: Int, body: String): AjaxEndpointGoneException? {
+        if (code != 407 && code != 404 && code != 405) return null
+        val message = when {
+            body.isBlank() -> "蓝奏解析服务响应异常（HTTP $code），请稍后重试"
+            body.trimStart().startsWith("<") -> "蓝奏返回了验证页面，请稍后重试或在分享页完成验证"
+            else -> "蓝奏解析服务响应异常，请稍后重试"
+        }
+        return AjaxEndpointGoneException(code, message)
+    }
+
+    /**
+     * 提交取链表单：主接口被判「已下线」（407/404/405）时，自动换另一个接口变体重试一次。
+     *
+     * 总请求数至多 2 次，有界不循环；备选也失败时透出备选的异常 —— 与改前单打主接口
+     * 的报错形态同类。主接口 URL 里没有可互换的路径段时直接透出原异常。
+     * [poster] 可注入，便于离线验证切换逻辑。
+     *
+     * @return 响应 JSON 与实际命中的接口 URL（供日志如实记录打的是哪个接口）。
+     */
+    internal fun postAjaxWithFallback(
+        primaryUrl: String,
+        poster: (String) -> JSONObject
+    ): Pair<JSONObject, String> {
+        return try {
+            poster(primaryUrl) to primaryUrl
+        } catch (e: AjaxEndpointGoneException) {
+            val alternate = alternateAjaxUrl(primaryUrl) ?: throw e
+            LanzouLog.note(
+                "取链接口 ${runCatching { URI(primaryUrl).path }.getOrNull().orEmpty()} 返回 HTTP ${e.code}" +
+                    "（接口可能已下线），切换 ${runCatching { URI(alternate).path }.getOrNull().orEmpty()} 重试"
+            )
+            poster(alternate) to alternate
+        }
+    }
+
     private fun formPost(
         url: String,
         fields: List<Pair<String, String>>,
@@ -1097,6 +1176,9 @@ class LanzouApi(
             if (resp.code == 429) throw IllegalStateException("蓝奏请求过于频繁，请稍后再试")
             val body = resp.body?.string().orEmpty()
             if (body.length > 4_000_000) throw IllegalStateException("蓝奏解析服务返回内容过大，请稍后重试")
+            // 接口已下线（407/404/405）：带状态码抛出，供取链路径切换 ajaxm/ajaxfile 变体；
+            // 文案与现行失败口径逐字一致，其他调用方（分页/验证）的外部报错不变。
+            ajaxGoneExceptionOrNull(resp.code, body)?.let { throw it }
             if (!resp.isSuccessful && body.isBlank()) {
                 throw IllegalStateException("蓝奏解析服务响应异常（HTTP ${resp.code}），请稍后重试")
             }
@@ -1110,7 +1192,7 @@ class LanzouApi(
         return builder.build()
     }
 
-    private fun buildShareInfo(raw: String, domain: String, pwd: String): ShareInfo {
+    private fun buildShareInfo(raw: String, domain: String, pwd: String, allowUrlPwd: Boolean = true): ShareInfo {
         val base = when {
             domain.isBlank() -> "https://pan.lanzoui.com"
             domain.contains("://") -> domain
@@ -1125,7 +1207,11 @@ class LanzouApi(
         // 蓝奏有时把提取码放在链接里（`.../xxxx?pwd=abcd`）而 info.pwd 为空。
         // 丢掉它会让后面的取链走"无密码"分支，服务端回「请输入密码」，
         // 最终显示成「提取码错误」—— 用户根本没机会输入过任何提取码。
-        val codeFromUrl = Regex("""[?&]pwd=([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1).orEmpty()
+        // 但 onof 已明确声明无密码时（allowUrlPwd=false），链接里的 ?pwd= 同样只是残留，
+        // 不能再从这条后门把它捡回来当真码用。
+        val codeFromUrl = if (allowUrlPwd) {
+            Regex("""[?&]pwd=([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1).orEmpty()
+        } else ""
         return ShareInfo(
             shareUrl = url,
             passcode = pwd.ifBlank { codeFromUrl },
@@ -1172,14 +1258,36 @@ class LanzouApi(
     /**
      * 下载接口 URL：优先页面里的 `domain1`/`domain2`（新版在 apifile.woozooo.com，跨域），
      * 其次页面中出现的绝对 ajaxm/ajaxfile 地址，最后回退同源。
+     *
+     * 带提取码时一律优先 ajaxm：蓝奏 CDN 已把 `ajaxfile.php` 下线（请求它回 407），
+     * 而旧逻辑恰恰是「带密码才走 ajaxfile」—— 密码分享全暴露在这条死路上。
+     * 候选就算是页面写死的 ajaxfile 地址也要换成 ajaxm；无密码路径的主选保持页面
+     * 候选原样（它本来就多走 ajaxm），成功请求序列不变。主选万一仍被判下线，
+     * 提交处还有一次互换重试（见 [postAjaxWithFallback]）。
      */
     internal fun resolveAjaxUrl(html: String, origin: String, fileId: String, withPwd: Boolean): String {
         val candidate = jsVar(html, "domain1")?.takeIf { it.contains("/ajax") }
             ?: jsVar(html, "domain2")?.takeIf { it.contains("/ajax") }
             ?: Regex("""https?://[^'"\s]+/(?:ajaxm|ajaxfile)\.php\?file=\d+""").find(html)?.value
             ?: findAjaxPath(html)?.let { absolutize(origin, it) }
-        if (!candidate.isNullOrBlank()) return candidate
-        return if (withPwd) "$origin/ajaxfile.php?file=$fileId" else "$origin/ajaxm.php?file=$fileId"
+        if (!candidate.isNullOrBlank()) return if (withPwd) preferAjaxm(candidate) else candidate
+        return "$origin/ajaxm.php?file=$fileId"
+    }
+
+    /** 把 ajaxfile 变体换成 ajaxm 变体（只换路径段，域名与 query 原样保留）；不是 ajaxfile 就原样返回。 */
+    internal fun preferAjaxm(url: String): String =
+        url.replace(Regex("""(?i)/ajaxfile\.php"""), "/ajaxm.php")
+
+    /**
+     * 取链接口的另一个变体：ajaxm ↔ ajaxfile 路径互换（两个接口收同一套 downprocess 表单）。
+     * URL 里没有这两个路径段时返回 null（无处可换，调用方直接透出原错误）。
+     */
+    internal fun alternateAjaxUrl(url: String): String? = when {
+        Regex("""(?i)/ajaxm\.php""").containsMatchIn(url) ->
+            url.replace(Regex("""(?i)/ajaxm\.php"""), "/ajaxfile.php")
+        Regex("""(?i)/ajaxfile\.php""").containsMatchIn(url) ->
+            url.replace(Regex("""(?i)/ajaxfile\.php"""), "/ajaxm.php")
+        else -> null
     }
 
     /**
