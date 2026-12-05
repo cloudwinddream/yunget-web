@@ -211,6 +211,18 @@ async function loadQuota(id) {
     `<div class="pbar ${cls}"><div style="width:${pct}%"></div></div>`;
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// 平台（网盘）返回的文件名/分享标题在服务端就被 HTML 实体转义过（如撇号以 &#39; 形态下发），
+// 全链路原样入库与透传，渲染时若直接 escapeHtml 就成了双重转义、页面显示出实体字面量。
+// escName 先解码一次实体再走 escapeHtml 单次转义：显示原文，且解码结果仍经转义、注入安全不变。
+const _entityTa = document.createElement('textarea');
+function decodeHtmlEntities(s) {
+  if (s == null) return '';
+  const str = String(s);
+  if (!str.includes('&')) return str;
+  _entityTa.innerHTML = str;
+  return _entityTa.value;
+}
+function escName(s) { return escapeHtml(decodeHtmlEntities(s)); }
 
 async function cookieLogin(pid) {
   const v = document.getElementById('ck-' + pid).value.trim();
@@ -421,8 +433,8 @@ function renderFiles() {
   sorted.forEach((f, i) => {
     const cb = `<input type="checkbox" data-i="${curFiles.indexOf(f)}" onchange="updateSel()">`;
     const name = f.isdir
-      ? `<a href="javascript:void(0)" onclick="enterDir(${curFiles.indexOf(f)})" style="color:#1a73e8">📁 ${escapeHtml(f.fname)}</a>`
-      : `📄 ${escapeHtml(f.fname)}`;
+      ? `<a href="javascript:void(0)" onclick="enterDir(${curFiles.indexOf(f)})" style="color:#1a73e8">📁 ${escName(f.fname)}</a>`
+      : `📄 ${escName(f.fname)}`;
     html += `<tr><td>${cb}</td><td>${name}</td><td>${f.isdir ? '-' : fmtSize(f.fsize)}</td><td style="color:#999;font-size:12px">${escapeHtml(f.modifyTime || '')}</td></tr>`;
   });
   el.innerHTML = html + '</table>';
@@ -518,13 +530,13 @@ function renderTask(t) {
       <div class="trow">
         <input type="checkbox" class="taskCk" data-id="${t.id}" ${selectedTasks.has(t.id) ? 'checked' : ''} onchange="taskCkChanged(this)">
         <div class="tbody">
-          <div class="name">${escapeHtml(t.fileName)}</div>
+          <div class="name">${escName(t.fileName)}</div>
           <div class="pbar ${bar}"><div style="width:${t.status === 'completed' ? 100 : pct}%"></div></div>
           <div class="meta">
             <span class="status ${t.status}">${STATUS_TXT[t.status] || t.status}</span>
             <span>${fmtSize(t.downloaded)} / ${fmtSize(t.total)}${t.total > 0 && t.status !== 'completed' ? ' · ' + pct + '%' : ''}</span>
             ${t.status === 'downloading' && t.speed > 0 ? `<span>${fmtSpeed(t.speed)}</span>` : ''}
-            ${t.relPath ? `<span style="color:#999">${escapeHtml(t.relPath)}</span>` : ''}
+            ${t.relPath ? `<span style="color:#999">${escName(t.relPath)}</span>` : ''}
           </div>
           ${t.error ? `<div class="err-text">${escapeHtml(t.error)}</div>` : ''}
           <div class="actions">${actions}</div>
@@ -555,12 +567,18 @@ function renderBatch(batchId, batchName, kids) {
   acts += `<button class="danger small" onclick="batchDelete('${batchId}', true, this)">删批次（任务+文件）</button>`;
   const head = document.createElement('div');
   head.innerHTML = `
-      <div class="trow"><div class="tbody">
-        <div class="name">📁 ${escapeHtml(batchName || '文件夹下载')}</div>
+      <div class="trow"><input type="checkbox" class="batchCk" data-batch="${batchId}" onchange="batchCkChanged('${batchId}', this.checked)"><div class="tbody">
+        <div class="name">📁 ${escName(batchName || '文件夹下载')}</div>
         <div class="pbar ${done === kids.length ? 'done' : (failed && !downloading ? 'fail' : '')}"><div style="width:${pct}%"></div></div>
         <div class="meta"><span>${stat}</span><span>${fmtSize(downBytes)} / ${fmtSize(totalBytes)}${totalBytes > 0 ? ' · ' + pct + '%' : ''}</span>${speed > 0 ? `<span>${fmtSpeed(speed)}</span>` : ''}</div>
         <div class="actions">${acts}</div>
       </div></div>`;
+  const bck = head.querySelector('.batchCk');
+  if (bck) {
+    const sel = kids.filter(t => selectedTasks.has(t.id)).length;
+    bck.checked = kids.length > 0 && sel === kids.length;
+    bck.indeterminate = sel > 0 && sel < kids.length;
+  }
   wrap.appendChild(head);
   if (open) {
     const box = document.createElement('div');
@@ -641,8 +659,9 @@ async function loadTasks() {
     cur[t.id] = t.status;
   });
   [...selectedTasks].forEach(id => { if (!(id in cur)) selectedTasks.delete(id); });
+  updateSpeedSummary();
   const el = document.getElementById('taskList');
-  if (!list.length) { el.innerHTML = '<div class="empty">暂无下载任务</div>'; updateSelCount(); return; }
+  if (!list.length) { el.innerHTML = '<div class="empty">暂无下载任务</div>'; refreshSelectionUI(); return; }
   el.innerHTML = '';
   const seenBatch = new Set();
   list.forEach(t => {
@@ -654,24 +673,50 @@ async function loadTasks() {
       el.appendChild(renderTask(t));
     }
   });
-  updateSelCount();
-  const all = document.querySelectorAll('.taskCk');
-  document.getElementById('ckAll').checked = all.length > 0 && [...all].every(c => c.checked);
+  refreshSelectionUI();
 }
 function toggleTaskCk(on) {
-  document.querySelectorAll('.taskCk').forEach(c => {
-    c.checked = on;
-    const id = +c.dataset.id;
-    if (on) selectedTasks.add(id); else selectedTasks.delete(id);
-  });
-  updateSelCount();
+  // 数据驱动：以 taskMap 全量为准（含折叠批次里未渲染的成员行），不再只勾 DOM 里现有的复选框
+  Object.values(taskMap).forEach(t => { if (on) selectedTasks.add(t.id); else selectedTasks.delete(t.id); });
+  document.querySelectorAll('.taskCk').forEach(c => { c.checked = selectedTasks.has(+c.dataset.id); });
+  refreshSelectionUI();
 }
 function taskCkChanged(cb) {
   const id = +cb.dataset.id;
   if (cb.checked) selectedTasks.add(id); else selectedTasks.delete(id);
+  refreshSelectionUI();
+}
+function batchCkChanged(batchId, on) {
+  Object.values(taskMap).filter(t => t.batchId === batchId).forEach(t => {
+    if (on) selectedTasks.add(t.id); else selectedTasks.delete(t.id);
+  });
+  document.querySelectorAll('.taskCk').forEach(c => { c.checked = selectedTasks.has(+c.dataset.id); });
+  refreshSelectionUI();
+}
+/** 全选框与各批次头复选框的三态，统一按 selectedTasks 与 taskMap 的数据关系刷新（含折叠批次成员） */
+function refreshSelectionUI() {
+  const total = Object.keys(taskMap).length;
+  const ckAll = document.getElementById('ckAll');
+  if (ckAll) {
+    ckAll.checked = total > 0 && selectedTasks.size >= total;
+    ckAll.indeterminate = selectedTasks.size > 0 && selectedTasks.size < total;
+  }
+  document.querySelectorAll('.batchCk').forEach(cb => {
+    const kids = Object.values(taskMap).filter(t => t.batchId === cb.dataset.batch);
+    const sel = kids.filter(t => selectedTasks.has(t.id)).length;
+    cb.checked = kids.length > 0 && sel === kids.length;
+    cb.indeterminate = sel > 0 && sel < kids.length;
+  });
   updateSelCount();
-  const all = document.querySelectorAll('.taskCk');
-  document.getElementById('ckAll').checked = all.length > 0 && [...all].every(c => c.checked);
+}
+/** 任务页顶部汇总：总下载速度（仅 status=downloading 的任务求和）＋正在下载数，随轮询刷新 */
+function updateSpeedSummary() {
+  const el = document.getElementById('speedSummary');
+  if (!el) return;
+  const dl = Object.values(taskMap).filter(t => t.status === 'downloading');
+  if (!dl.length) { el.textContent = '当前没有任务在下载'; return; }
+  const sum = dl.reduce((a, t) => a + (t.speed || 0), 0);
+  el.textContent = `总下载速度 ${sum > 0 ? fmtSpeed(sum) : '0 B/s'} · 正在下载 ${dl.length} 个任务`;
 }
 function updateSelCount() {
   document.getElementById('selCount').textContent = selectedTasks.size ? `已选 ${selectedTasks.size} 项` : '';
@@ -765,7 +810,7 @@ async function loadTrash() {
     d.className = 'task';
     d.innerHTML = `
       <div class="trow"><div class="tbody">
-        <div class="name">${escapeHtml(e.fileName)}</div>
+        <div class="name">${escName(e.fileName)}</div>
         <div class="meta"><span>${fmtSize(e.size)}</span><span>删除于 ${new Date(e.deletedAt).toLocaleString()}</span><span>剩余 ${e.remainingDays} 天</span></div>
         <div class="meta" style="color:#999">${escapeHtml(e.originalPath)}</div>
         <div class="actions"><button class="ghost small" onclick="trashRestore('${e.id}')">恢复</button><button class="danger small" onclick="trashPurge('${e.id}')">彻底删除</button></div>
@@ -1152,7 +1197,7 @@ async function loadFavorites() {
   if (!favs.length) { card.style.display = 'none'; return; }
   card.style.display = 'block';
   document.getElementById('favChips').innerHTML = favs.map(e =>
-    `<button class="favchip" title="${escapeHtml(e.link)}" onclick="reparseHist('${e.id}')">⭐ ${escapeHtml(e.title || e.link)}</button>`
+    `<button class="favchip" title="${escapeHtml(e.link)}" onclick="reparseHist('${e.id}')">⭐ ${escName(e.title || e.link)}</button>`
   ).join('');
 }
 async function loadHistory() {
@@ -1164,7 +1209,7 @@ async function loadHistory() {
   const item = e => `
     <div class="hist">
       <div class="hmain">
-        <div class="htitle">${e.favorite ? '⭐ ' : ''}${escapeHtml(e.title || '(无标题)')}</div>
+        <div class="htitle">${e.favorite ? '⭐ ' : ''}${escName(e.title || '(无标题)')}</div>
         <div class="hmeta">${escapeHtml(e.platformName)} · ${fmtTime(e.createdAt)} · ${escapeHtml(e.link)}</div>
       </div>
       <div class="hacts">
@@ -1263,7 +1308,7 @@ function driveCurFid() { return driveStack[driveStack.length - 1].fid; }
 function renderDriveCrumb() {
   document.getElementById('driveCrumb').innerHTML = driveStack.map((c, i) =>
     (i ? ' <span class="csep">›</span> ' : '') +
-    `<button class="ghost small" onclick="driveCrumbTo(${i})">${escapeHtml(c.name)}</button>`).join('');
+    `<button class="ghost small" onclick="driveCrumbTo(${i})">${escName(c.name)}</button>`).join('');
 }
 function driveCrumbTo(n) { driveStack = driveStack.slice(0, n + 1); loadDrive(); }
 function driveRefresh() { loadDrive(); }
@@ -1290,7 +1335,7 @@ async function loadDrive() {
     <div class="drow">
       <input type="checkbox" class="dck" onchange="driveToggleOne(${i}, this.checked)">
       <span class="dic">${f.isdir ? '📁' : '📄'}</span>
-      ${f.isdir ? `<button class="dname link" onclick="driveEnter(${i})">${escapeHtml(f.fname)}</button>` : `<span class="dname">${escapeHtml(f.fname)}</span>`}
+      ${f.isdir ? `<button class="dname link" onclick="driveEnter(${i})">${escName(f.fname)}</button>` : `<span class="dname">${escName(f.fname)}</span>`}
       <span class="dmeta">${f.isdir ? '' : fmtSize(f.fsize)}${f.modifyTime ? ' · ' + escapeHtml(f.modifyTime) : ''}</span>
       <span class="dacts">
         ${f.isdir ? '' : `<button class="ghost small" onclick="driveDownload(${i})">下载</button>`}
@@ -1314,7 +1359,7 @@ async function driveShare(i) {
   const box = document.getElementById('driveShareBox');
   const txt = r.data.shareUrl + (r.data.passcode ? '  提取码：' + r.data.passcode : '');
   const warn = r.data.warning ? `<div class="hint" style="margin-top:4px">⚠️ ${escapeHtml(r.data.warning)}</div>` : '';
-  box.innerHTML = `<div class="sharebox"><span>「${escapeHtml(f.fname)}」分享链接：<b>${escapeHtml(r.data.shareUrl)}</b>${r.data.passcode ? ' · 提取码 <b>' + escapeHtml(r.data.passcode) + '</b>' : ''}${warn}</span><span class="row" style="gap:8px"><button class="ghost small" onclick="navigator.clipboard.writeText('${txt.replace(/'/g, "")}').then(()=>showMsg('driveMsg','已复制分享链接',true))">复制</button><button class="ghost small" onclick="document.getElementById('driveShareBox').innerHTML=''">关闭</button></span></div>`;
+  box.innerHTML = `<div class="sharebox"><span>「${escName(f.fname)}」分享链接：<b>${escapeHtml(r.data.shareUrl)}</b>${r.data.passcode ? ' · 提取码 <b>' + escapeHtml(r.data.passcode) + '</b>' : ''}${warn}</span><span class="row" style="gap:8px"><button class="ghost small" onclick="navigator.clipboard.writeText('${txt.replace(/'/g, "")}').then(()=>showMsg('driveMsg','已复制分享链接',true))">复制</button><button class="ghost small" onclick="document.getElementById('driveShareBox').innerHTML=''">关闭</button></span></div>`;
 }
 async function driveRename(i) {
   const f = driveItems[i];

@@ -132,7 +132,11 @@ table.files tr.dir:hover td { background: #f6f9ff; }
 .diritem:last-child { border-bottom: none; }
 .diritem:hover { background: #f0f6ff; }
 .dirempty { padding: 16px 12px; font-size: 13px; color: #999; text-align: center; }
+.speedsum { font-size: 13px; color: #555; margin-bottom: 10px; }
 .batch { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; margin-bottom: 10px; background: #fbfcfe; }
+.batch .trow { display: flex; gap: 10px; align-items: flex-start; }
+.batch .trow .batchCk { margin-top: 3px; width: 16px; height: 16px; flex-shrink: 0; }
+.batch .tbody { flex: 1; min-width: 0; }
 .batch .kids { margin: 8px 0 0 16px; border-left: 2px solid #eef1f5; padding-left: 10px; }
 .batch .kids .task { padding: 8px 0; border-bottom: 1px dashed #eef1f5; }
 .batch .kids .task:last-child { border-bottom: none; }
