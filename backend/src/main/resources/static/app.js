@@ -554,11 +554,20 @@ function renderBatch(batchId, batchName, kids) {
   const downBytes = kids.reduce((a, t) => a + Math.min(t.downloaded || 0, t.total || (t.downloaded || 0)), 0);
   const speed = kids.reduce((a, t) => a + (t.speed || 0), 0);
   const pct = totalBytes > 0 ? Math.min(100, Math.round(downBytes * 100 / totalBytes)) : (kids.length && done === kids.length ? 100 : 0);
-  let stat;
-  if (downloading > 0) stat = `下载中 ${done}/${kids.length}`;
-  else if (done === kids.length) stat = '已完成';
-  else if (failed > 0 && done + failed === kids.length) stat = `完成（${failed} 个失败）`;
-  else stat = `已暂停 ${done}/${kids.length}${failed ? ` · ${failed} 失败` : ''}`;
+  // 聚合进度行统一以「 · 」分段、单 span 输出：.batch 下没有 .task .meta 的 flex gap 样式，
+  // 靠相邻 span 拼接必然粘连（如「5/7」与「7.0 GB」粘成「5/77.0 GB」），故在此把整行拼好再渲染
+  let statusWord;
+  if (downloading > 0) statusWord = '下载中';
+  else if (done === kids.length) statusWord = '已完成';
+  else if (failed > 0 && done + failed === kids.length) statusWord = '完成';
+  else statusWord = '已暂停';
+  const segs = [statusWord];
+  if (kids.length > 1) segs.push(`${done}/${kids.length} 个文件`);
+  if (failed > 0 && downloading === 0 && done < kids.length) segs.push(`${failed} 个失败`);
+  segs.push(`${fmtSize(downBytes)} / ${fmtSize(totalBytes)}`);
+  if (totalBytes > 0) segs.push(`${pct}%`);
+  if (speed > 0) segs.push(fmtSpeed(speed));
+  const statLine = segs.join(' · ');
   const open = expandedBatches.has(batchId);
   let acts = `<button class="ghost small" onclick="toggleBatch('${batchId}')">${open ? '收起' : '展开'}</button>`;
   if (downloading > 0) acts += `<button class="ghost small" onclick="batchOp('${batchId}','pause')">暂停全部</button>`;
@@ -570,7 +579,7 @@ function renderBatch(batchId, batchName, kids) {
       <div class="trow"><input type="checkbox" class="batchCk" data-batch="${batchId}" onchange="batchCkChanged('${batchId}', this.checked)"><div class="tbody">
         <div class="name">📁 ${escName(batchName || '文件夹下载')}</div>
         <div class="pbar ${done === kids.length ? 'done' : (failed && !downloading ? 'fail' : '')}"><div style="width:${pct}%"></div></div>
-        <div class="meta"><span>${stat}</span><span>${fmtSize(downBytes)} / ${fmtSize(totalBytes)}${totalBytes > 0 ? ' · ' + pct + '%' : ''}</span>${speed > 0 ? `<span>${fmtSpeed(speed)}</span>` : ''}</div>
+        <div class="meta"><span>${statLine}</span></div>
         <div class="actions">${acts}</div>
       </div></div>`;
   const bck = head.querySelector('.batchCk');
