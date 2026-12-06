@@ -15,9 +15,16 @@ object BaiduConstants {
     const val UA_WEB =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    /** 百度客户端 UA（yun/api/list、filemanager、locatedownload 使用） */
+    /** 百度客户端 UA（yun/api/list、filemanager 等老接口与 CDN 下载请求头使用） */
     const val UA_NETDISK =
         "netdisk;12.24.6;piano;android-android;16;JSbridge4.4.0;jointBridge;1.1.0"
+
+    /** 百度 P2P SDK 的 User-Agent（locatedownload 动态签名请求面使用；CDN 下载请求头仍用 UA_NETDISK） */
+    const val UA_P2SP =
+        "netdisk;P2SP;3.0.20.242;netdisk;8.9.7.101;PC;PC-Windows;10.0.19045;WindowsBaiduYunGuanJia"
+
+    /** P2P 内核协议版本（locatedownload 签名参数集的 version 字段） */
+    const val P2P_SDK_VERSION = "3.0.20.242"
 
     /** 百度网盘统一 app_id */
     const val APP_ID = "250528"
